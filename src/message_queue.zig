@@ -3,6 +3,18 @@ const message = @import("message.zig");
 const Helper = @import("helper.zig");
 
 const MessageQueue = @This();
+const SackHandler = @import("sack_handler.zig");
+const Scheduler = @import("stream_scheduler.zig");
+
+const StreamHashMap = Helper.StreamMap(StreamState);
+const AllocError = std.mem.Allocator.Error;
+
+const min_fragment_payload = 4;
+
+/// The chunk header and the new cumulative tsn of a FORWARD TSN or I-FORWARD-TSN chunk.
+const forward_tsn_header_size = 8;
+const forward_tsn_entry_size = 4;
+const iforward_tsn_entry_size = 8;
 
 pub const Event = union(enum) {
     buffered_amount_low_threshold: u16,
@@ -36,20 +48,6 @@ pub const FastRetransmit = struct {
     tsn: u32,
     size: u32,
 };
-
-const SackHandler = @import("sack_handler.zig");
-const Fifo = @import("message_scheduler/fifo.zig");
-const RoundRobin = @import("message_scheduler/round_roubin.zig");
-
-const StreamHashMap = Helper.StreamMap(StreamState);
-const AllocError = std.mem.Allocator.Error;
-
-const min_fragment_payload = 4;
-
-/// The chunk header and the new cumulative tsn of a FORWARD TSN or I-FORWARD-TSN chunk.
-const forward_tsn_header_size = 8;
-const forward_tsn_entry_size = 4;
-const iforward_tsn_entry_size = 8;
 
 pub const Message = struct {
     id: u32,
@@ -109,6 +107,7 @@ const StreamState = struct {
     curr_message_index: u32,
     buffered_low_thresh: u32,
     buffered: u32,
+    weight: u16,
 
     const init = StreamState{
         .messages = .empty,
@@ -120,6 +119,7 @@ const StreamState = struct {
         .message_offset = 0,
         .buffered_low_thresh = 0,
         .buffered = 0,
+        .weight = 1,
     };
 
     fn deinit(stream_state: *StreamState, allocator: std.mem.Allocator) void {
@@ -307,76 +307,10 @@ pub const DataType = enum(u8) {
     idata = message.idata_chunk_header_size,
 };
 
-/// FIFO for DATA chunks, round robin once I-DATA chunks let the fragments of different messages interleave.
-const StreamScheduler = union(enum) {
-    fifo: Fifo,
-    round_robin: RoundRobin,
-
-    fn init(data_type: DataType) StreamScheduler {
-        return switch (data_type) {
-            .data => .{ .fifo = .empty },
-            .idata => .{ .round_robin = .empty },
-        };
-    }
-
-    fn deinit(self: *StreamScheduler, allocator: std.mem.Allocator) void {
-        switch (self.*) {
-            inline else => |*s| s.deinit(allocator),
-        }
-    }
-
-    fn clear(self: *StreamScheduler) void {
-        switch (self.*) {
-            inline else => |*s| s.clear(),
-        }
-    }
-
-    fn ensureUnusedCapacity(self: *StreamScheduler, allocator: std.mem.Allocator, count: usize) AllocError!void {
-        return switch (self.*) {
-            inline else => |*s| s.ensureUnusedCapacity(allocator, count),
-        };
-    }
-
-    fn peek(self: *const StreamScheduler) ?u16 {
-        return switch (self.*) {
-            inline else => |*s| s.peek(),
-        };
-    }
-
-    fn pushMessage(self: *StreamScheduler, stream_id: u16, had_unsent: bool) void {
-        switch (self.*) {
-            inline else => |*s| s.pushMessage(stream_id, had_unsent),
-        }
-    }
-
-    fn chunkSent(self: *StreamScheduler, message_done: bool, stream_has_more: bool) void {
-        switch (self.*) {
-            inline else => |*s| s.chunkSent(message_done, stream_has_more),
-        }
-    }
-
-    fn messageDropped(self: *StreamScheduler) void {
-        switch (self.*) {
-            inline else => |*s| s.messageDropped(),
-        }
-    }
-
-    fn skipStream(self: *StreamScheduler) void {
-        switch (self.*) {
-            inline else => |*s| s.skipStream(),
-        }
-    }
-
-    fn dropStreams(self: *StreamScheduler, max_streams: u16) void {
-        switch (self.*) {
-            inline else => |*s| s.dropStreams(max_streams),
-        }
-    }
-};
-
 data_type: DataType,
+scheduler: Scheduler.Type,
 sack_handler: SackHandler,
-stream_scheduler: StreamScheduler,
+stream_scheduler: Scheduler.StreamScheduler,
 streams: StreamHashMap,
 chunks: std.Deque(MessageChunk),
 events: std.Deque(Event),
@@ -392,8 +326,9 @@ pending_forward_tsn: bool,
 pub fn init(initial_tsn: u32) MessageQueue {
     return .{
         .data_type = .data,
+        .scheduler = .wfq,
         .sack_handler = .init(initial_tsn),
-        .stream_scheduler = .init(.data),
+        .stream_scheduler = .init(.data, .wfq),
         .streams = .empty,
         .chunks = .empty,
         .events = .empty,
@@ -429,7 +364,7 @@ pub fn close(self: *MessageQueue, allocator: std.mem.Allocator, initial_tsn: u32
     self.pending_forward_tsn = false;
     self.sack_handler = .init(initial_tsn);
     self.stream_scheduler.deinit(allocator);
-    self.stream_scheduler = .init(.data);
+    self.stream_scheduler = .init(.data, self.scheduler);
     self.data_type = .data;
 }
 
@@ -439,21 +374,14 @@ pub fn close(self: *MessageQueue, allocator: std.mem.Allocator, initial_tsn: u32
 pub fn setDataType(self: *MessageQueue, allocator: std.mem.Allocator, data_type: DataType) AllocError!void {
     std.debug.assert(self.chunks.len == 0);
     if (self.data_type == data_type) return;
-
-    var scheduler: StreamScheduler = .init(data_type);
-    errdefer scheduler.deinit(allocator);
-    var it = self.streams.iterator();
-    while (it.next()) |entry| {
-        const stream_state = entry.value_ptr;
-        for (stream_state.curr_message_index..stream_state.messages.len) |index| {
-            try scheduler.ensureUnusedCapacity(allocator, 1);
-            scheduler.pushMessage(entry.key_ptr.*, index != stream_state.curr_message_index);
-        }
-    }
-
-    self.stream_scheduler.deinit(allocator);
-    self.stream_scheduler = scheduler;
+    try self.rebuildScheduler(allocator, data_type, self.scheduler);
     self.data_type = data_type;
+}
+
+pub fn setScheduler(self: *MessageQueue, allocator: std.mem.Allocator, scheduler: Scheduler.Type) AllocError!void {
+    if (self.scheduler == scheduler) return;
+    if (self.data_type == .idata) try self.rebuildScheduler(allocator, .idata, scheduler);
+    self.scheduler = scheduler;
 }
 
 pub fn pushData(self: *MessageQueue, allocator: std.mem.Allocator, data: []const u8, config: message.UserMessageConfig) !void {
@@ -472,7 +400,7 @@ pub fn pushUserMessage(self: *MessageQueue, allocator: std.mem.Allocator, msg: *
     if (!result.found_existing) result.value_ptr.* = .init;
     const had_unsent = result.value_ptr.curr_message_index < result.value_ptr.messages.len;
     try result.value_ptr.pushMessage(allocator, msg);
-    self.stream_scheduler.pushMessage(msg.stream_id, had_unsent);
+    self.stream_scheduler.pushMessage(msg.stream_id, result.value_ptr.weight, had_unsent);
 }
 
 pub fn dropMessages(self: *MessageQueue, allocator: std.mem.Allocator, max_streams: u16) AllocError![]u16 {
@@ -555,6 +483,13 @@ pub fn setBufferedAmountLowThreshold(self: *MessageQueue, allocator: std.mem.All
     const entry = try self.streams.getOrPut(allocator, stream_id);
     if (!entry.found_existing) entry.value_ptr.* = .init;
     entry.value_ptr.buffered_low_thresh = threshold;
+}
+
+pub fn setStreamWeight(self: *MessageQueue, allocator: std.mem.Allocator, stream_id: u16, weight: u16) AllocError!void {
+    std.debug.assert(weight != 0);
+    const entry = try self.streams.getOrPut(allocator, stream_id);
+    if (!entry.found_existing) entry.value_ptr.* = .init;
+    entry.value_ptr.weight = weight;
 }
 
 pub fn handleShutdownChunk(self: *MessageQueue, allocator: std.mem.Allocator, cumulative_tsn: u32) CumulativeAck {
@@ -764,6 +699,22 @@ pub fn hasUnsentMessages(self: *const MessageQueue, streams: ?[]const u16) bool 
     return false;
 }
 
+fn rebuildScheduler(self: *MessageQueue, allocator: std.mem.Allocator, data_type: DataType, scheduler_type: Scheduler.Type) AllocError!void {
+    var scheduler: Scheduler.StreamScheduler = .init(data_type, scheduler_type);
+    errdefer scheduler.deinit(allocator);
+    var it = self.streams.iterator();
+    while (it.next()) |entry| {
+        const stream_state = entry.value_ptr;
+        for (stream_state.curr_message_index..stream_state.messages.len) |index| {
+            try scheduler.ensureUnusedCapacity(allocator, 1);
+            scheduler.pushMessage(entry.key_ptr.*, stream_state.weight, index != stream_state.curr_message_index);
+        }
+    }
+
+    self.stream_scheduler.deinit(allocator);
+    self.stream_scheduler = scheduler;
+}
+
 fn dropAcknowledged(self: *MessageQueue, allocator: std.mem.Allocator) u32 {
     if (self.chunks.len == 0) return 0;
     var data_size: u32 = 0;
@@ -874,7 +825,7 @@ fn nextNewChunk(
         self.events.pushBackAssumeCapacity(.{ .buffered_amount_low_threshold = chunk.stream_id });
     }
 
-    self.stream_scheduler.chunkSent(chunk.flags.end_fragment, stream_state.curr_message_index < stream_state.messages.len);
+    self.stream_scheduler.chunkSent(chunk.length, chunk.flags.end_fragment, stream_state.curr_message_index < stream_state.messages.len);
     return written;
 }
 
@@ -1457,8 +1408,8 @@ test "MessageQueue.nextFastRetransmit: abandon messages" {
             defer msg_queue.deinit(testing.allocator);
             msg_queue.rwnd = 10_000;
 
-            try msg_queue.pushData(testing.allocator, "a", .{ .stream_id = 1, .ppid = 0, .policy = .{ .max_retransmit = 0 } });
-            for (0..3) |_| try msg_queue.pushData(testing.allocator, "b", .{ .stream_id = 0, .ppid = 0 });
+            try msg_queue.pushData(testing.allocator, "a", .{ .stream_id = 0, .ppid = 0, .policy = .{ .max_retransmit = 0 } });
+            for (0..3) |_| try msg_queue.pushData(testing.allocator, "b", .{ .stream_id = 1, .ppid = 0 });
             for (0..4) |_| _ = try msg_queue.nextChunk(testing.allocator, &buffer, .{}, 0) orelse return error.TestFailure;
 
             // tsn 1 gets three miss indications
@@ -1647,6 +1598,24 @@ test "MessageQueue.nextChunk: DATA chunks are sent in the order the messages wer
     for ([_][]const u8{ "aaaa", "bbbb", "cccc" }) |data| {
         _ = (try msg_queue.nextChunk(testing.allocator, &buffer, .{}, 0)).?;
         try testing.expectEqualStrings(data, buffer[message.data_chunk_header_size..][0..4]);
+    }
+}
+
+test "MessageQueue.setScheduler: WFQ sends the chunks of each stream in proportion to its weight" {
+    var msg_queue = testQueue(1, .idata);
+    defer msg_queue.deinit(testing.allocator);
+    msg_queue.rwnd = 10_000;
+
+    try msg_queue.setScheduler(testing.allocator, .wfq);
+    try msg_queue.setStreamWeight(testing.allocator, 2, 2);
+    for ([_][]const u8{ "aaaa", "bbbb", "cccc", "dddd", "eeee", "ffff" }, 0..) |data, index| {
+        try msg_queue.pushData(testing.allocator, data, .{ .stream_id = @intCast(1 + index % 2), .ppid = 0 });
+    }
+
+    var buffer: [64]u8 = undefined;
+    for ([_][]const u8{ "aaaa", "bbbb", "dddd", "cccc", "ffff", "eeee" }) |data| {
+        _ = (try msg_queue.nextChunk(testing.allocator, &buffer, .{}, 0)).?;
+        try testing.expectEqualStrings(data, buffer[message.idata_chunk_header_size..][0..4]);
     }
 }
 

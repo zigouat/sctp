@@ -21,11 +21,13 @@ pub fn getCheckSum(data: []const u8) u32 {
     return crc.final();
 }
 
-pub const StreamArrayMap = std.ArrayHashMapUnmanaged(u16, void, StreamArrayMapContext, false);
-
 /// A hash map keyed by stream id, stream ids are their own hash.
 pub fn StreamMap(comptime V: type) type {
     return std.HashMapUnmanaged(u16, V, StreamMapContext, std.hash_map.default_max_load_percentage);
+}
+
+pub fn StreamArrayMap(comptime V: type) type {
+    return std.ArrayHashMapUnmanaged(u16, V, StreamArrayMapContext, false);
 }
 
 const StreamMapContext = struct {

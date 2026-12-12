@@ -12,4 +12,5 @@ test {
     _ = @import("sack_handler.zig");
     _ = @import("stream_reset.zig");
     _ = @import("tsn_bit_set.zig");
+    _ = @import("message_scheduler/wfq.zig");
 }

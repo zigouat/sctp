@@ -401,8 +401,12 @@ pub fn bufferedAmount(self: *const Association, stream: u16) ?u32 {
     return self.message_queue.bufferedAmount(stream);
 }
 
-pub fn setBufferedAmountLowThreshold(self: *Association, stream: u16, threshold: u32) std.mem.Allocator.Error!void {
-    return self.message_queue.setBufferedAmountLowThreshold(self.allocator, stream, threshold);
+pub fn setBufferedAmountLowThreshold(assoc: *Association, stream: u16, threshold: u32) std.mem.Allocator.Error!void {
+    return assoc.message_queue.setBufferedAmountLowThreshold(assoc.allocator, stream, threshold);
+}
+
+pub fn setStreamWeight(assoc: *Association, stream_id: u16, weight: u16) std.mem.Allocator.Error!void {
+    try assoc.message_queue.setStreamWeight(assoc.allocator, stream_id, weight);
 }
 
 pub const StreamResetError = error{UnsupportedExtension} || StreamReset.ResetError;
