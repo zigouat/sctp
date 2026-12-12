@@ -100,7 +100,7 @@ const Deferred = struct {
 const SeqNumCheck = enum { new, retransmission, bad };
 /// Streams with a pending outgoing reset, rebuilt from `requests` when an outgoing part completes since a stream may
 /// be in several requests.
-streams: Helper.StreamArrayMap,
+streams: Helper.StreamArrayMap(void),
 /// Streams of the queued requests in order.
 request_streams: std.Deque(u16),
 /// Set when a request is queued to reset all the streams.

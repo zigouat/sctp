@@ -4,6 +4,7 @@ const std = @import("std");
 
 const WFQ = @This();
 const AllocError = std.mem.Allocator.Error;
+const StreamMap = @import("../helper.zig").StreamArrayMap(u64);
 
 // The virtual times are scaled so dividing a chunk size by a u16 weight keeps its precision.
 const time_scale = 65_536;
@@ -23,7 +24,7 @@ const Stream = struct {
 system_virtual_time: u64,
 streams: std.PriorityQueue(Stream, void, Stream.compare),
 // The finish virtual time of the last chunk of the streams with nothing left to send.
-idle_streams: std.AutoArrayHashMapUnmanaged(u16, u64),
+idle_streams: StreamMap,
 
 pub const empty: WFQ = .{
     .system_virtual_time = 0,
